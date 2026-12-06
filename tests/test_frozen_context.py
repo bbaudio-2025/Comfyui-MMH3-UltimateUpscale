@@ -69,6 +69,18 @@ def test_profile_on_packed_mask_matches_5d():
     assert torch.equal(got.reshape(b, c, t, h, w), m5 * profile.view(1, 1, t, 1, 1))
 
 
+def test_whole_chunk_masks_freeze_the_audio():
+    # default seam: the video samples everywhere, the audio is kept (as in the tile path)
+    mv, ma = fc.whole_chunk_masks(ta=263)
+    assert mv.shape == (1, 1, 1, 1, 1) and float(mv.min()) == 1.0
+    assert ma.shape == (1, 32, 2, 263) and float(ma.abs().max()) == 0.0
+    # frozen context: the time profile on the video, the audio kept as well
+    keep = fc.keep_profile(12, 7)
+    mv, ma = fc.whole_chunk_masks(ta=40, keep=keep)
+    assert mv.shape == (1, 1, 12, 1, 1) and mv.flatten().tolist() == keep.tolist()
+    assert float(ma.abs().max()) == 0.0
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

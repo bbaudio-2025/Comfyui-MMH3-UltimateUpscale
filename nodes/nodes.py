@@ -1657,12 +1657,12 @@ class MMH3UltimateUpscale(io.ComfyNode):
                         cond_i, fun_control["control_net"], fun_control["vae"], chunk_hint,
                         fun_control["strength"], sigmas, fun_control,
                         getattr(model, "model_sampling", None))
-                piece = {"samples": comfy.nested_tensor.NestedTensor((chunk_v, chunk_a))}
-                if keep is not None:
-                    # same masks as a tile: the time profile on the video, the audio kept as is
-                    piece["noise_mask"] = comfy.nested_tensor.NestedTensor((
-                        keep.view(1, 1, -1, 1, 1),
-                        torch.zeros((1, 32, 2, chunk_a.shape[-1]), device=chunk_a.device, dtype=chunk_a.dtype)))
+                # same masks as a tile: the audio is kept as is (not noised and re-drawn with the video), the video
+                # samples everywhere except a frozen context
+                mv, ma = frozen_context.whole_chunk_masks(chunk_a.shape[-1], keep=keep, device=chunk_a.device,
+                                                          dtype=chunk_a.dtype)
+                piece = {"samples": comfy.nested_tensor.NestedTensor((chunk_v, chunk_a)),
+                         "noise_mask": comfy.nested_tensor.NestedTensor((mv, ma))}
                 out = sample_piece(piece, cond_i, model, noise, sampler, sigmas, negative, cfg)
                 chunk_out_v = out.tensors[0]
 

@@ -84,6 +84,21 @@ def keep_profile(t, frozen, device=None):
     return p
 
 
+def whole_chunk_masks(ta, keep=None, device=None, dtype=torch.float32):
+    """(video_mask, audio_mask) for a chunk sampled whole (no spatial split).
+
+    The audio is kept as is (mask 0), exactly like in every tile of the spatial path: without a mask the sampler
+    noises the audio stream with the video and re-generates it, and the video is then drawn against re-generated
+    audio (the node outputs the input audio either way, so this only shows as weaker lip-sync). The video mask is
+    the frozen-context time profile `keep` ([T]) or 1 everywhere."""
+    if keep is None:
+        video = torch.ones((1, 1, 1, 1, 1), dtype=torch.float32, device=device)
+    else:
+        video = keep.to(device=device, dtype=torch.float32).view(1, 1, -1, 1, 1)
+    audio = torch.zeros((1, 32, 2, int(ta)), dtype=dtype, device=device)
+    return video, audio
+
+
 def apply_keep_to_packed(flat_video, profile, channels, frame_size):
     """Multiply the video part of a PACKED denoise mask ([B, C*T*H*W], channel-major) by a per-latent profile.
 
