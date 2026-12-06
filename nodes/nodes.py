@@ -10,6 +10,11 @@ Pipeline (auto, no graph wiring):
       -> temporal stitch
       -> output AV latent
 
+Temporal seam: by default neighbouring chunks share an overlap that both re-sample and
+that is cross-faded. With `context_frames` on the temporal split params the seam is a
+frozen context instead (frozen_context.py): the previous chunk's last frames are planted
+in the head of the next chunk and kept by the noise mask; nothing is cross-faded.
+
 Helpers (frame/token mapping, re-anchoring, spatial tiling, seam blending,
 stitching) are self-contained copies of the logic used by the
 Comfyui-MiniMax-H3-LatentSplit project so this plugin has no dependency on it.
@@ -45,6 +50,7 @@ import latent_preview
 from comfy_api.latest import io
 
 from .h3_latent_upscaler import _compute_upscale_target, _scan_models, upscale_video, unload_upscale_model
+from . import frozen_context
 
 try:
     from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
@@ -276,7 +282,8 @@ def make_fade_mask(tile_h, tile_w, ol_h, ol_w, done_top, done_left,
     return mask
 
 
-def _dynamic_fade_closure(sp, fw, fh, tr, tc, tr_s, tc_s, ovh, ovw, done_top, done_left, video_flat, mn=0.0):
+def _dynamic_fade_closure(sp, fw, fh, tr, tc, tr_s, tc_s, ovh, ovw, done_top, done_left, video_flat, mn=0.0,
+                          keep=None):
     """Return a per-step denoise_mask_function that narrows/widens the fade, or
     None when the fade schedule is off or there is nothing to vary.
 
@@ -285,7 +292,9 @@ def _dynamic_fade_closure(sp, fw, fh, tr, tc, tr_s, tc_s, ovh, ovw, done_top, do
     elements belong to the video tile; the rest (audio) must be left untouched.
     `video_flat` is the flattened size of the video tile latent. `mn` is the
     masked_area_noise in 0..1: it raises the per-step mask toward 1 letting
-    noise into the masked band."""
+    noise into the masked band. `keep` is the frozen-context time profile ([T],
+    0 = frozen latent): the rebuilt video mask is multiplied by it again so the
+    per-step fade never releases a frozen context."""
     schedule = sp.get("dynamic_fade", "off")
     if schedule == "off":
         return None
@@ -341,8 +350,11 @@ def _dynamic_fade_closure(sp, fw, fh, tr, tc, tr_s, tc_s, ovh, ovw, done_top, do
             idx = int((sigmas > sigma + 1e-6).sum())
         m = masks[min(idx, len(masks) - 1)]
         flat = denoise_mask.clone()
-        flat.reshape(denoise_mask.shape[0], -1)[:, :video_flat] = \
-            m.reshape(1, -1).repeat(denoise_mask.shape[0], n_frames)
+        video = m.reshape(1, -1).repeat(denoise_mask.shape[0], n_frames)
+        if keep is not None:
+            video = frozen_context.apply_keep_to_packed(
+                video, keep, channels=n_frames // keep.numel(), frame_size=s_tok)
+        flat.reshape(denoise_mask.shape[0], -1)[:, :video_flat] = video
         return flat
 
     return step_fn
@@ -836,10 +848,12 @@ def temporal_append(acc_v, acc_a, chunk_v, chunk_a, index, k0, f0):
 
 
 def spatial_process(chunk_v, chunk_a, cond, sp, model, noise, sampler, sigmas, negative, cfg,
-                    fun_control=None, inpaint=None):
+                    fun_control=None, inpaint=None, keep=None):
     """Inner loop: spatial split -> per-tile sampling -> spatial stitch.
     Mirrors the spatial split/extract/append trio. Audio is carried unchanged
-    (frozen in every tile, never re-sampled). Returns (reassembled_video, info)."""
+    (frozen in every tile, never re-sampled). `keep` is the frozen-context time
+    profile ([T], 0 = frozen latent, see frozen_context.py) applied on top of every
+    tile's spatial mask. Returns (reassembled_video, info)."""
     sampling = getattr(model, "model_sampling", None)
     tw = int(sp["tile_width"]) // 16
     th = int(sp["tile_height"]) // 16
@@ -902,6 +916,9 @@ def spatial_process(chunk_v, chunk_a, cond, sp, model, noise, sampler, sigmas, n
             m[tr:tr_s, :] = 0.0
             m[:, tc:tc_s] = 0.0
             mv = (m + mn * (1.0 - m))[None, None, None]
+            if keep is not None:
+                # frozen context: 0 on the planted latents in every tile, after masked_area_noise
+                mv = mv * keep.to(device=mv.device, dtype=mv.dtype).view(1, 1, -1, 1, 1)
             ma = torch.zeros((1, 32, 2, ta), device=chunk_a.device, dtype=chunk_a.dtype)
             piece = {
                 "samples": comfy.nested_tensor.NestedTensor((tile, chunk_a)),
@@ -942,7 +959,7 @@ def spatial_process(chunk_v, chunk_a, cond, sp, model, noise, sampler, sigmas, n
             dynamic = _dynamic_fade_closure(
                 sp, fw, fh, tr, tc, tr_s, tc_s, ovh, ovw,
                 done_top=(i > 0), done_left=(j > 0),
-                video_flat=math.prod(tile.shape[1:]), mn=mn)
+                video_flat=math.prod(tile.shape[1:]), mn=mn, keep=keep)
             if dynamic is not None:
                 model.set_model_denoise_mask_function(dynamic)
             try:
@@ -1108,6 +1125,8 @@ class MMH3TemporalSplitParams(io.ComfyNode):
                              tooltip="Pixel frames of overlap between consecutive chunks. MUST be a multiple of 17; recommended 17. Must be smaller than chunk_length."),
                 io.Float.Input("anchor_strength", default=0.999, min=0.0, max=1.0, step=0.01,
                                tooltip="How much of the previous chunk's re-sampled boundary the frozen frame-0 anchor keeps: 1.0 = exact content, 0.999 = model default, 0.0 = no anchoring."),
+                io.Int.Input("context_frames", default=0, min=0, max=56, step=1, optional=True,
+                             tooltip="0 = the overlap is re-sampled in both chunks and cross-faded (default). 5 / 22 / 39 / 56 = frozen-context seam: the previous chunk's last N frames (its result) are written into the head of the next chunk and frozen, the next chunk continues them, nothing is cross-faded and the audio is kept as is. 22 is the usual choice. temporal_overlap and anchor_strength are not used in this mode."),
             ],
             outputs=[
                 H3_TEMPORAL_PARAM.Output("temporal_split_param",
@@ -1116,17 +1135,21 @@ class MMH3TemporalSplitParams(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, chunk_length, temporal_overlap, anchor_strength) -> io.NodeOutput:
+    def execute(cls, chunk_length, temporal_overlap, anchor_strength, context_frames=0) -> io.NodeOutput:
         if chunk_length % 17 != 0:
             raise ValueError(f"chunk_length must be a multiple of 17 (the model's keyframe grid step); got {chunk_length}")
         if temporal_overlap % 17 != 0:
             raise ValueError(f"temporal_overlap must be a multiple of 17 (the model's keyframe grid step); got {temporal_overlap}")
         if temporal_overlap >= chunk_length:
             raise ValueError("temporal_overlap must be smaller than chunk_length")
+        context_frames = int(context_frames or 0)
+        if context_frames:
+            frozen_context.context_steps(context_frames)  # ValueError off the 17-frame grid
         param = {
             "chunk_length": chunk_length,
             "temporal_overlap": temporal_overlap,
             "anchor_strength": anchor_strength,
+            "context_frames": context_frames,
         }
         return io.NodeOutput(param)
 
@@ -1518,10 +1541,19 @@ class MMH3UltimateUpscale(io.ComfyNode):
         tv = video.shape[2]
         ta = audio.shape[-1]
 
+        # new_from[i] = first latent of window i that goes into the result; None = the cross-faded overlap seam
+        new_from = None
+        context_frames = int((temporal_split_param or {}).get("context_frames") or 0)
         if temporal_split_param is not None:
             chunk_length = int(temporal_split_param["chunk_length"])
             overlap = int(temporal_split_param["temporal_overlap"])
-            bounds, frame_count = compute_segments(tv, chunk_length, overlap)
+            if context_frames:
+                windows = frozen_context.compute_context_segments(tv, chunk_length, context_frames)
+                bounds = [w[:4] for w in windows]
+                new_from = [w[4] for w in windows]
+                frame_count = frames_for_tokens(tv)
+            else:
+                bounds, frame_count = compute_segments(tv, chunk_length, overlap)
             anchor_strength = temporal_split_param["anchor_strength"]
         else:
             frame_count = frames_for_tokens(tv)
@@ -1573,6 +1605,16 @@ class MMH3UltimateUpscale(io.ComfyNode):
                 chunk_v, _, _ = upscale_latent(chunk_v, latent_upscale_param)
                 upscaled = True
 
+            # 1b. frozen context: the head of this window IS the previous result (already at the
+            #     upscaled size); the time profile keeps it frozen (0) and lets the rest sample (1)
+            ctx = (new_from[i] - k0) if new_from is not None else 0
+            keep = None
+            if new_from is not None:
+                if ctx > 0:
+                    chunk_v = chunk_v.clone()
+                    chunk_v[:, :, :ctx] = acc_v[:, :, k0:new_from[i]].to(device=chunk_v.device, dtype=chunk_v.dtype)
+                keep = frozen_context.keep_profile(chunk_v.shape[2], ctx, device=chunk_v.device)
+
             # 2. time re-anchor; keyframe video latents are always resized to the
             #    (possibly upscaled) chunk size - the H3 packed layout requires
             #    keyframes on the sampled target's spatial grid, and in the intended
@@ -1580,7 +1622,8 @@ class MMH3UltimateUpscale(io.ComfyNode):
             cond_i = reanchor_conditioning(conditioning, f0, f1, (chunk_v.shape[3], chunk_v.shape[4]))
 
             # 3. pin frame-0 keyframe to the previous chunk's re-sampled frame
-            if i > 0 and acc_v is not None:
+            #    (not with a frozen context: the previous frames are in the latent itself)
+            if i > 0 and acc_v is not None and new_from is None:
                 cond_i = anchor_conditioning(cond_i, acc_v, f0, anchor_strength)
 
             # 4. inner loop: spatial split -> sample -> stitch
@@ -1594,7 +1637,7 @@ class MMH3UltimateUpscale(io.ComfyNode):
                 chunk_out_v, tile_info = spatial_process(
                     chunk_v, chunk_a, cond_i, spatial_split_param,
                     model, noise, sampler, sigmas, negative, cfg,
-                    fun_control=fun_control, inpaint=inpaint_param,
+                    fun_control=fun_control, inpaint=inpaint_param, keep=keep,
                 )
                 tile_info = dict(tile_info)
                 tile_info["chunk"] = i
@@ -1615,11 +1658,34 @@ class MMH3UltimateUpscale(io.ComfyNode):
                         fun_control["strength"], sigmas, fun_control,
                         getattr(model, "model_sampling", None))
                 piece = {"samples": comfy.nested_tensor.NestedTensor((chunk_v, chunk_a))}
+                if keep is not None:
+                    # same masks as a tile: the time profile on the video, the audio kept as is
+                    piece["noise_mask"] = comfy.nested_tensor.NestedTensor((
+                        keep.view(1, 1, -1, 1, 1),
+                        torch.zeros((1, 32, 2, chunk_a.shape[-1]), device=chunk_a.device, dtype=chunk_a.dtype)))
                 out = sample_piece(piece, cond_i, model, noise, sampler, sigmas, negative, cfg)
                 chunk_out_v = out.tensors[0]
 
             # 5. temporal stitch
-            acc_v, acc_a = temporal_append(acc_v, acc_a, chunk_out_v, chunk_a, i, k0, f0)
+            seg_extra = {}
+            if new_from is not None:
+                # only the new latents go into the result; the frozen ones must come back as planted
+                frozen_diff = 0.0
+                if ctx > 0:
+                    frozen_diff = float((chunk_out_v[:, :, :ctx].float()
+                                         - chunk_v[:, :, :ctx].to(chunk_out_v.device).float()).abs().max())
+                new = chunk_out_v[:, :, ctx:]
+                acc_v = new if acc_v is None else torch.cat(
+                    [acc_v, new.to(device=acc_v.device, dtype=acc_v.dtype)], dim=2)
+                acc_a = audio  # kept as is in every window: the output audio is the input audio
+                seg_extra = {"context_frames": frames_for_tokens(new_from[i]) - f0,
+                             "new_from_frame": frames_for_tokens(new_from[i]),
+                             "frozen_max_diff": frozen_diff}
+                print(f"[MMH3 Ultimate Upscale] chunk {i + 1}/{len(bounds)}: frames {f0}..{f1 - 1}, "
+                      f"frozen context {seg_extra['context_frames']} frame(s), new from frame "
+                      f"{seg_extra['new_from_frame']}, frozen latents max|out-in| = {frozen_diff:.3g}", flush=True)
+            else:
+                acc_v, acc_a = temporal_append(acc_v, acc_a, chunk_out_v, chunk_a, i, k0, f0)
 
             segments_debug.append({
                 "chunk": i,
@@ -1630,6 +1696,7 @@ class MMH3UltimateUpscale(io.ComfyNode):
                 "upscaled": upscaled,
                 "spatial_h": chunk_v.shape[3],
                 "spatial_w": chunk_v.shape[4],
+                **seg_extra,
             })
 
         # all chunks sampled & stitched: the diffusion model is no longer needed,
