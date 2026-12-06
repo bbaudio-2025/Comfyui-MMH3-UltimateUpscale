@@ -49,15 +49,21 @@ def context_steps(context_frames):
     return tokens_for_frames(context_frames)
 
 
-def compute_context_segments(tv, chunk_length, context_frames):
+def compute_context_segments(tv, chunk_length, context_frames, lead=False):
     """Windows for the frozen-context seam: [(k0, f0, k1, f1, new_k)].
 
     [k0, k1) is the window that is sampled (latents), f0/f1 its pixel frames; new_k is where its new latents start
     (k0 for the first window, k0 + context for every later one, i.e. the previous window's end). Every window starts
     on a VAE cycle; the window length is the cycle-aligned length nearest to `chunk_length` frames; a remainder
-    shorter than one cycle is folded into the last window."""
+    shorter than one cycle is folded into the last window.
+
+    lead: the latent starts with `context_frames` placeholder frames for an outside context (`context_latent`, the
+    previous clip's tail), so the first window is a continuation as well: its new latents start after the context."""
     ctx = context_steps(context_frames)
     tv = int(tv)
+    if lead and tv <= ctx:
+        raise ValueError(f"with a context_latent the latent must start with {context_frames} placeholder frames and "
+                         f"go on after them; it has {frames_for_tokens(tv)} frames")
     phase = ctx % CYCLE
     want = tokens_for_frames(int(chunk_length))
     cands = [n for n in range(ctx + CYCLE, max(want, ctx + CYCLE) + CYCLE + 1) if n % CYCLE == phase]
@@ -66,7 +72,7 @@ def compute_context_segments(tv, chunk_length, context_frames):
     k1 = min(win, tv)
     if tv - k1 < CYCLE:
         k1 = tv
-    out = [(0, 0, k1, frames_for_tokens(k1), 0)]
+    out = [(0, 0, k1, frames_for_tokens(k1), ctx if lead else 0)]
     while k1 < tv:
         k0 = k1 - ctx
         end = min(k1 + step, tv)
@@ -75,6 +81,27 @@ def compute_context_segments(tv, chunk_length, context_frames):
         out.append((k0, frames_for_tokens(k0), end, frames_for_tokens(end), k1))
         k1 = end
     return out
+
+
+def lead_context(context_latent, video, context_frames):
+    """The outside context for the first window: the last `context_frames` frames of `context_latent` (a LATENT dict
+    holding a video latent [1, C, T, H, W] or an AV latent whose first tensor is the video), as latents.
+
+    It must be the previous clip's result at the size the chunks are sampled at, encoded on its own (22 frames = a
+    native 7-latent clip), so its tail starts on a VAE cycle - the same thing the seam plants between chunks."""
+    s = context_latent["samples"] if isinstance(context_latent, dict) else context_latent
+    if hasattr(s, "tensors"):
+        s = s.tensors[0]
+    if not torch.is_tensor(s) or s.dim() != 5 or s.shape[0] != 1:
+        raise ValueError("context_latent must be one H3 video latent [1, C, T, H, W] (or an AV latent)")
+    if s.shape[1] != video.shape[1]:
+        raise ValueError(f"context_latent has {s.shape[1]} channels, the latent {video.shape[1]}")
+    ctx = context_steps(context_frames)
+    if s.shape[2] < ctx or (s.shape[2] - ctx) % CYCLE:
+        raise ValueError(f"context_latent has {s.shape[2]} latents: its last {context_frames} frames ({ctx} latents) "
+                         f"must start on a VAE cycle - encode 17n + 5 frames, e.g. exactly the previous clip's last "
+                         f"{context_frames}")
+    return s[:, :, -ctx:]
 
 
 def keep_profile(t, frozen, device=None):

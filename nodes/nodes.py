@@ -1493,6 +1493,8 @@ class MMH3UltimateUpscale(io.ComfyNode):
                                            tooltip="Output of 'MMH3 Fun Controlnet Params'. When connected, every chunk/tile is sampled with a Fun ControlNet that guides the re-generation toward the provided control video (auto-cropped to each chunk's time range and tile's spatial window, and upscaled from low-res per the selected mode). Leave unconnected to disable."),
                 H3_INPAINT_PARAM.Input("inpaint_param", optional=True,
                                        tooltip="Output of 'MMH3 Spatial Inpaint Params'. When connected with a spatial split, every non-first tile's overlap strips are pinned to the already-sampled neighbour content (VAE-decoded source + spatial fade mask), removing visible tile seams. Leave unconnected to disable."),
+                io.Latent.Input("context_latent", optional=True,
+                                tooltip="Continue a previous clip (e.g. the next take of a chain) with the frozen-context seam: the previous clip's UPSCALED last context_frames frames, encoded on their own at the sampled size. They replace the first context_frames frames of 'latent' (placeholders: put the previous clip's tail in front of the source) and stay frozen like every chunk seam. The output keeps them: drop the first context_frames frames after decoding. Needs context_frames on the temporal split params."),
             ],
             outputs=[
                 io.Latent.Output("latent", tooltip="Upscaled, re-sampled, stitched MiniMax H3 AV latent."),
@@ -1508,7 +1510,7 @@ class MMH3UltimateUpscale(io.ComfyNode):
                 negative=None, cfg=1.0,
                 temporal_split_param=None, spatial_split_param=None,
                 latent_upscale_param=None, fun_control_param=None,
-                inpaint_param=None) -> io.NodeOutput:
+                inpaint_param=None, context_latent=None) -> io.NodeOutput:
         samples = latent["samples"]
         if not is_h3_av_latent(samples):
             raise ValueError("MMH3UltimateUpscale expects a MiniMax H3 AV latent (nested video [B,24,T,H,W] + audio [B,32,2,T])")
@@ -1544,11 +1546,17 @@ class MMH3UltimateUpscale(io.ComfyNode):
         # new_from[i] = first latent of window i that goes into the result; None = the cross-faded overlap seam
         new_from = None
         context_frames = int((temporal_split_param or {}).get("context_frames") or 0)
+        lead = None
+        if context_latent is not None:
+            if not context_frames:
+                raise ValueError("context_latent needs context_frames on 'MMH3 Temporal Split Params' (22 is usual)")
+            lead = frozen_context.lead_context(context_latent, video, context_frames)
         if temporal_split_param is not None:
             chunk_length = int(temporal_split_param["chunk_length"])
             overlap = int(temporal_split_param["temporal_overlap"])
             if context_frames:
-                windows = frozen_context.compute_context_segments(tv, chunk_length, context_frames)
+                windows = frozen_context.compute_context_segments(tv, chunk_length, context_frames,
+                                                                  lead=lead is not None)
                 bounds = [w[:4] for w in windows]
                 new_from = [w[4] for w in windows]
                 frame_count = frames_for_tokens(tv)
@@ -1564,6 +1572,11 @@ class MMH3UltimateUpscale(io.ComfyNode):
         acc_a = None
         segments_debug = []
         tiles_debug = []
+        if lead is not None:
+            # the previous clip's tail stands in for a window 0: window 1 plants it over its placeholder head
+            acc_v = lead
+            print(f"[MMH3 Ultimate Upscale] continuing a previous clip: {context_frames} frame(s) of context_latent "
+                  f"frozen in the head of chunk 1", flush=True)
 
         # 'all' upscale mode: materialize the whole upscaled control video once so
         # every chunk crops from it; the other modes keep the low-res control and
@@ -1610,6 +1623,9 @@ class MMH3UltimateUpscale(io.ComfyNode):
             ctx = (new_from[i] - k0) if new_from is not None else 0
             keep = None
             if new_from is not None:
+                if ctx > 0 and tuple(acc_v.shape[3:]) != tuple(chunk_v.shape[3:]):
+                    raise ValueError(f"context_latent is {tuple(acc_v.shape[3:])} latent pixels, chunk {i + 1} is "
+                                     f"{tuple(chunk_v.shape[3:])}: encode the previous clip at the sampled size")
                 if ctx > 0:
                     chunk_v = chunk_v.clone()
                     chunk_v[:, :, :ctx] = acc_v[:, :, k0:new_from[i]].to(device=chunk_v.device, dtype=chunk_v.dtype)

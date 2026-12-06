@@ -81,6 +81,49 @@ def test_whole_chunk_masks_freeze_the_audio():
     assert float(ma.abs().max()) == 0.0
 
 
+def test_segments_with_a_lead_in_context():
+    # the latent starts with 22 placeholder frames for an outside context: window 1 is a continuation too
+    assert fc.compute_context_segments(47, 102, 22, lead=True) == [(0, 0, 32, 107, 7), (25, 85, 47, 158, 32)]
+    assert fc.compute_context_segments(20, 102, 22, lead=True) == [(0, 0, 20, 68, 7)]
+    try:
+        fc.compute_context_segments(7, 102, 22, lead=True)
+    except ValueError as e:
+        assert "placeholder" in str(e)
+    else:
+        raise AssertionError("a latent that is only the placeholder has nothing to continue")
+
+
+class _AV:
+    """Stands in for ComfyUI's NestedTensor (video, audio)."""
+
+    def __init__(self, *tensors):
+        self.tensors = tensors
+
+
+def _tail(steps, c=24, h=2, w=3):
+    return -1000.0 - torch.arange(steps, dtype=torch.float32).view(1, 1, steps, 1, 1).expand(1, c, steps, h, w)
+
+
+def test_lead_context_is_the_tail_of_the_context_latent():
+    video = torch.zeros(1, 24, 47, 2, 3)
+    assert torch.equal(fc.lead_context({"samples": _tail(7)}, video, 22), _tail(7))
+    longer = torch.cat([torch.zeros(1, 24, 5, 2, 3), _tail(7)], dim=2)       # 39 frames: its last 22 on a cycle
+    assert torch.equal(fc.lead_context({"samples": _AV(longer, torch.zeros(1, 32, 2, 65))}, video, 22), _tail(7))
+
+
+def test_lead_context_is_checked():
+    video = torch.zeros(1, 24, 47, 2, 3)
+    bad = {"off the cycle": _tail(8), "too short": _tail(5), "other channels": _tail(7, c=16),
+           "a batch": torch.cat([_tail(7), _tail(7)], dim=0)}
+    for why, t in bad.items():
+        try:
+            fc.lead_context({"samples": t}, video, 22)
+        except ValueError as e:
+            assert "context_latent" in str(e), (why, e)
+        else:
+            raise AssertionError(f"accepted a context latent that is {why}")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
