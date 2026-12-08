@@ -11,6 +11,8 @@ The architecture is auto-detected from the checkpoint's key layout:
   - 3D ("conv_in.weight", "in_blocks.N.in_layers.*"): pure Conv3d backbone.
   - 2D ("resizer.conv_in.weight", "temporal_blocks.N.*"): Conv2d backbone run per
     frame, with Conv1d-style temporal blocks interleaved every other block.
+  - Steppe ("steppe.*" safetensors metadata): a separate 259M generative latent
+    upscaler whose runtime is vendored under steppe_vendor/ (2x steps only).
 
 DELIBERATE DIVERGENCE FROM UPSTREAM - do not "sync" this away: the checkpoint
 loader here accepts .safetensors only. Upstream also accepts pickle checkpoints
@@ -22,6 +24,8 @@ execution risk; weights_only=True is not a reliable mitigation on torch < 2.6
 import math
 import os
 import re
+import importlib.util
+import sys
 
 import torch
 import torch.nn as nn
@@ -755,6 +759,170 @@ class _VideoLatentResizer2D(nn.Module):
         return _unflat_bt(out, b, t)
 
 
+# ---------------------------------------------------------------------------
+# Steppe (TensorForger) generative latent upscaler bridge
+#
+# Steppe is not a conv upscaler: it is a small rectified-flow transformer that
+# generates the missing detail on the (2x) latent grid and needs no prompt. The
+# H3 video variant consumes exactly the 24-channel latents this plugin already
+# hands around, in ComfyUI's own latent space (no mean/std normalisation), so it
+# can take over the per-chunk upscale stage unchanged. Only 2x steps are
+# possible, hence target sizes must be 2x (or a chained 4x/8x).
+#
+# The runtime (the `steppe` package) is NOT vendored here: it belongs to the
+# ComfyUI-Steppe node. It is imported from that node when installed (falling
+# back to a pip-installed package), and loading fails with an actionable message
+# otherwise.
+# ---------------------------------------------------------------------------
+
+_STEPPE_LATENT_SPACE = "h3_video"
+
+
+def _read_safetensors_metadata(path):
+    from safetensors import safe_open
+    with safe_open(path, framework="pt") as f:
+        return dict(f.metadata() or {})
+
+
+def _steppe_latent_space(meta):
+    """Latent space of a Steppe checkpoint, or None if it is not one.
+
+    Released files carry 'steppe.format' / 'steppe.latent_space' (written by the
+    release exporter); research checkpoints of the same project carry 'vae' and
+    'model_config' instead. Both are readable from the header without loading a
+    single tensor."""
+    if not meta:
+        return None
+    if "steppe.format" in meta or "steppe.latent_space" in meta:
+        return meta.get("steppe.latent_space", "")
+    if "model_config" in meta and "vae" in meta:
+        return meta["vae"]
+    return None
+
+
+_STEPPE_MODULE = None
+
+
+def _steppe_module():
+    """Import the `steppe` runtime: the copy vendored in steppe_vendor/ first (so
+    no second custom node is needed), then an installed ComfyUI-Steppe node, then
+    a pip-installed package. Loaded by path because ComfyUI does not keep
+    custom_nodes on sys.path."""
+    global _STEPPE_MODULE
+    if _STEPPE_MODULE is not None:
+        return _STEPPE_MODULE
+
+    plugin_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = [os.path.join(plugin_dir, "steppe_vendor", "steppe", "__init__.py")]
+
+    custom_nodes = os.path.dirname(plugin_dir)
+    if os.path.isdir(custom_nodes):
+        for entry in sorted(os.listdir(custom_nodes)):
+            candidates.append(os.path.join(custom_nodes, entry, "steppe", "__init__.py"))
+
+    for pkg in candidates:
+        if not os.path.isfile(pkg):
+            continue
+        spec = importlib.util.spec_from_file_location(
+            "_mmh3_steppe", pkg, submodule_search_locations=[os.path.dirname(pkg)])
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_mmh3_steppe"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("_mmh3_steppe", None)
+            continue
+        _STEPPE_MODULE = mod
+        return mod
+
+    try:
+        import steppe as mod
+    except Exception as exc:
+        raise RuntimeError(
+            "This checkpoint is a Steppe model, but the Steppe runtime could not be "
+            "imported (the bundled copy in steppe_vendor/steppe should have been used). "
+            "Put steppe_h3_video_259M_4step.safetensors (from "
+            "https://huggingface.co/TensorForger/Steppe-H3-Video) into latent_upscale_models "
+            "and make sure the plugin folder was not partially copied."
+        ) from exc
+    _STEPPE_MODULE = mod
+    return mod
+
+
+class _SteppeChunkUpscaler(nn.Module):
+    """Adapter so the plugin's cache/offload/device helpers work unchanged: the
+    Steppe network is registered as a submodule, while the upscaler object keeps
+    the latent-space and settings logic."""
+
+    def __init__(self, upscaler, module):
+        super().__init__()
+        self.upscaler = upscaler
+        self.net = upscaler.model      # registered: .to()/.parameters() move it
+        self.steppe = module
+        self.info = upscaler.info
+
+    def upscale_chunk(self, latents, target_hw=None, hff=None, spatial=True, temporal=False,
+                      temporal_window=0):
+        if spatial:
+            h, w = latents.shape[-2:]
+            th, tw = int(target_hw[0]), int(target_hw[1])
+            ratio = th / h
+            if abs(tw / w - ratio) > 1e-6 or ratio not in (2.0, 4.0, 8.0):
+                raise ValueError(
+                    f"Steppe upscales by whole powers of two only; got {h}x{w} -> {th}x{tw}. "
+                    f"Set the target width/height to exactly 2x (or 4x/8x, applied as chained "
+                    f"2x passes) the chunk's latent grid.")
+        else:
+            ratio = 1.0
+
+        settings = self.steppe.UpscaleSettings(
+            spatial=spatial,
+            temporal=temporal,
+            hff=None if hff is None or float(hff) < 0 else float(hff),
+            guidance=1.0,
+            steps=None,              # model default: 4 for the distilled H3 model
+            seed=0,
+            temporal_window=int(temporal_window or 0),
+        )
+
+        # H3 video latents follow 2 + 5n frames. A temporal chunk cut by this
+        # plugin is a multiple of 5 (boundaries snap to the 5-token keyframe
+        # grid), which Steppe rejects. Pad the tail up to the next valid length
+        # and crop it off afterwards: the model's phase embedding is
+        # `arange(T) % 5`, so keeping the padding at the END leaves every real
+        # frame on the same phase it has in the full clip, while prepending
+        # would shift all of them.
+        t = int(latents.shape[2])
+        if temporal and t == 1:
+            raise ValueError(
+                "Steppe frame-rate upscaling needs at least 7 source latent frames "
+                "(22 pixel frames); this latent has 1.")
+        pad = 0 if t == 1 else (-(t - 2)) % 5
+        if temporal and t + pad < 7:
+            pad += 5
+        if pad:
+            latents = torch.cat(
+                [latents, latents[:, :, -1:].expand(-1, -1, pad, -1, -1)], dim=2)
+
+        def on_pass():
+            try:
+                from comfy import model_management
+                model_management.throw_exception_if_processing_interrupted()
+            except Exception:
+                pass
+
+        device = next(self.parameters()).device
+        out = latents
+        for _ in range(int(round(math.log2(ratio))) if spatial else 1):
+            # Steppe moves the input to `device` itself and returns float32 on CPU.
+            out = self.upscaler.upscale(out, settings, device, on_pass)
+        if pad:
+            # Frame-rate mode returns 2 * (T + pad) - 2 frames, so the padding
+            # costs two output frames each.
+            out = out[:, :, :out.shape[2] - (2 * pad if temporal else pad)]
+        return out
+
+
 _MODEL_CACHE = {}
 
 # Only safetensors checkpoints are accepted, and they are rejected *before* the
@@ -1015,30 +1183,53 @@ def load_upscale_model(name, device, precision):
         raise FileNotFoundError(
             f"Model file not found: {name} (searched: {', '.join(_model_dirs())})")
 
-    raw_sd = _load_raw_sd(path)
-    up_sd = _extract_upscaler_sd(raw_sd)
-
-    if _is_2d_sd(up_sd):
-        model = _build_model_2d(name, up_sd)
-        arch = "2D"
-    else:
-        cfg = _detect_arch(up_sd)
-        if cfg["in_channels"] != 24:
-            raise ValueError(
-                f"Checkpoint '{name}' is not an H3 latent upscaler "
-                f"(expected 24 input channels, got {cfg['in_channels']})."
-            )
-        model = _LatentResizer3D(
-            in_channels=cfg["in_channels"], in_blocks=cfg["in_blocks"], out_blocks=cfg["out_blocks"],
-            channels=cfg["channels"], dropout=cfg["dropout"], attn=cfg["attn"],
-            temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
-        )
-        model.load_state_dict(up_sd, strict=True)
-        arch = "3D"
-
     dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}.get(precision, torch.float32)
+
+    # Steppe writes its latent space into the safetensors metadata, so it can be
+    # recognised from the header alone - no need to load half a gigabyte of
+    # tensors just to fail the conv architecture detection.
+    meta = {}
+    if _model_ext(path) in _SUPPORTED_MODEL_EXTENSIONS:
+        try:
+            meta = _read_safetensors_metadata(path)
+        except Exception:
+            meta = {}
+    steppe_space = _steppe_latent_space(meta)
+
+    if steppe_space is not None:
+        if steppe_space != _STEPPE_LATENT_SPACE:
+            raise ValueError(
+                f"'{name}' is a Steppe model for the '{steppe_space}' latent space; this node "
+                f"needs the H3 video model (steppe_h3_video_*.safetensors).")
+        module = _steppe_module()
+        # Upstream only ships bf16/fp32 loading paths; fp16 has too little range
+        # for the flow transformer, so it is widened instead of honoured.
+        steppe_dtype = torch.float32 if dtype == torch.float32 else torch.bfloat16
+        upscaler = module.load_upscaler_file(path, dtype=steppe_dtype)
+        model = _SteppeChunkUpscaler(upscaler, module)
+        arch = f"Steppe ({steppe_space})"
+    else:
+        up_sd = _extract_upscaler_sd(_load_raw_sd(path))
+        if _is_2d_sd(up_sd):
+            model = _build_model_2d(name, up_sd)
+            arch = "2D"
+        else:
+            cfg = _detect_arch(up_sd)
+            if cfg["in_channels"] != 24:
+                raise ValueError(
+                    f"Checkpoint '{name}' is not an H3 latent upscaler "
+                    f"(expected 24 input channels, got {cfg['in_channels']})."
+                )
+            model = _LatentResizer3D(
+                in_channels=cfg["in_channels"], in_blocks=cfg["in_blocks"], out_blocks=cfg["out_blocks"],
+                channels=cfg["channels"], dropout=cfg["dropout"], attn=cfg["attn"],
+                temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
+            )
+            model.load_state_dict(up_sd, strict=True)
+            arch = "3D"
+
     model = model.to(device).eval().requires_grad_(False)
-    if dtype != torch.float32:
+    if steppe_space is None and dtype != torch.float32:
         model = model.to(dtype)
 
     _MODEL_CACHE[cache_key] = model
@@ -1076,8 +1267,8 @@ def _compute_upscale_target(width, height, h_in, w_in):
 
 
 def upscale_video(video, param):
-    """Upscale one chunk's video latent with the H3 latent upscaler (3D or 2D,
-    auto-detected). Audio untouched.
+    """Upscale one chunk's video latent with the H3 latent upscaler (3D/2D conv
+    or Steppe, auto-detected). Audio untouched.
 
     Returns (upscaled_video, new_h, new_w). The target is computed in pixel
     space (explicit width/height, snapped to the VAE 16x grid), then the
@@ -1110,17 +1301,67 @@ def upscale_video(video, param):
 
     s = video.to(device=dev, dtype=compute_dtype, copy=True)
     model = load_upscale_model(model_name, dev, precision)
-    norm_mean, norm_std = _make_norm_tensors(dev, compute_dtype)
 
     with torch.inference_mode():
-        s = s.sub(norm_mean).div(norm_std)
-        # tier (1-6) is the 2D model's sharpness control; the 3D model ignores it.
-        out = model(s, scale=eff, target_size=(t, h_out, w_out),
-                    tier=param.get("sharpness"))
-        del s
-        out = out.mul(norm_std).add(norm_mean)
+        if isinstance(model, _SteppeChunkUpscaler):
+            # Steppe works on the latents exactly as ComfyUI hands them over
+            # (H3 video space has no mean/std), so the conv normalisation below
+            # must not be applied.
+            out = model.upscale_chunk(s, (h_out, w_out), hff=param.get("steppe_hff"))
+            del s
+        else:
+            norm_mean, norm_std = _make_norm_tensors(dev, compute_dtype)
+            s = s.sub(norm_mean).div(norm_std)
+            # tier (1-6) is the 2D model's sharpness control; the 3D model ignores it.
+            out = model(s, scale=eff, target_size=(t, h_out, w_out),
+                        tier=param.get("sharpness"))
+            del s
+            out = out.mul(norm_std).add(norm_mean)
 
     out = out.to(device="cpu", dtype=orig_dtype)
     if param.get("offload_model", True):
         unload_upscale_model(model_name, dev, precision)
     return out, h_out, w_out
+
+
+def upscale_temporal(video, param):
+    """Steppe 2x frame-rate passes over the whole clip latent.
+
+    Deliberately runs *after* sampling and stitching: doubling the frame count
+    takes the latent off H3's native time grid (the audio token pack and the
+    chunk/keyframe bookkeeping all assume it), so the result may be VAE-decoded
+    but must not be re-sampled. The audio latent is untouched - the clip keeps
+    its duration and only the frame rate goes up (each pass is 2x latent ~= 1.96x
+    pixel frames because of the 2 + 5n layout).
+
+    `steppe_2x_frame_pass` chains that pass N times (T -> 2T-2 keeps the 2 + 5n
+    invariant, so every pass is valid), for 4x/8x... frame rates. Only the first
+    pass sees native H3 latents; later passes interpolate between generated
+    frames, which is outside what the model was trained on, so 2+ passes are
+    experimental and roughly triple / quadruple the runtime.
+    """
+    model_name = param["model_name"]
+    device = param["device"]
+    precision = param["precision"]
+    passes = max(0, min(3, int(param.get("steppe_2x_frame_pass", 0) or 0)))
+    if passes == 0:
+        return video
+
+    dev = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
+    if str(model_name).startswith("("):
+        raise ValueError("steppe_2x_frame_pass needs an upscale model selected in the params node.")
+    model = load_upscale_model(model_name, dev, precision)
+    if not isinstance(model, _SteppeChunkUpscaler):
+        raise ValueError(
+            "steppe_2x_frame_pass only works with a Steppe checkpoint "
+            "(steppe_h3_video_*.safetensors); the selected model is a 3D/2D conv upscaler.")
+
+    window = int(param.get("steppe_2x_frame_window", 0) or 0)
+    with torch.inference_mode():
+        out = video.to(device=dev)
+        for _ in range(passes):
+            out = model.upscale_chunk(
+                out, target_hw=None, hff=param.get("steppe_hff"),
+                spatial=False, temporal=True, temporal_window=window,
+            )
+    return out.to(device="cpu", dtype=video.dtype)
