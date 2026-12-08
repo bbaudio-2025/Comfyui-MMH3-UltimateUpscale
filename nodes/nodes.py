@@ -44,7 +44,8 @@ import comfy.utils
 import latent_preview
 from comfy_api.latest import io
 
-from .h3_latent_upscaler import _compute_upscale_target, _scan_models, upscale_video, unload_upscale_model
+from .h3_latent_upscaler import (_compute_upscale_target, _scan_models, upscale_temporal,
+                                 upscale_video, unload_upscale_model)
 
 try:
     from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
@@ -637,6 +638,15 @@ def upscale_latent(video, param):
     return upscale_video_interp(video, param)
 
 
+def upscale_temporal_latent(video, param):
+    """Post-sampling Steppe 2x frame-rate pass over the stitched clip latent.
+    Audio is untouched (duration unchanged, frame rate doubles)."""
+    out = upscale_temporal(video, param)
+    if param.get("offload_model", True):
+        unload_upscale_model(param["model_name"], param["device"], param["precision"])
+    return out
+
+
 # ---------------------------------------------------------------------------
 # sampling helpers
 # ---------------------------------------------------------------------------
@@ -993,18 +1003,20 @@ class MMH3LatentUpscaleWithModelParams(io.ComfyNode):
             category="model/latent/minimax",
             description=(
                 "Bundle the H3 latent upscale settings for the 'MMH3 Ultimate "
-                "Upscale' node. Uses the minimax_h3_latent_upscaler_3d or "
-                "minimax_h3_latent_upscaler_2d checkpoints from the "
-                "latent_upscale_models folder (not the standard LatentUpscale "
+                "Upscale' node. Uses the minimax_h3_latent_upscaler_3d / _2d conv "
+                "checkpoints or the Steppe H3 video models (steppe_h3_video_*) from "
+                "the latent_upscale_models folder (not the standard LatentUpscale "
                 "loader - the H3 weights do not match its supported architectures). "
-                "The architecture (3D/2D) is detected from the weights. "
+                "The architecture is detected from the weights: 3D/2D conv, or Steppe "
+                "generative upscaling (needs the ComfyUI-Steppe runtime installed, and "
+                "only supports 2x steps). "
                 "Only .safetensors checkpoints are accepted; pickle formats such as "
                 ".pth are refused because they can execute arbitrary code when loaded."
             ),
             search_aliases=["h3 upscale params", "upscale param", "h3 upscale"],
             inputs=[
                 io.Combo.Input("model_name", options=_scan_models(),
-                               tooltip="The H3 latent upscale model file in the latent_upscale_models folder (e.g. minimax_h3_latent_upscaler_3d_*.safetensors or minimax_h3_latent_upscaler_2d_conv_v1*.safetensors). Only .safetensors is accepted - .pth/.pt/.ckpt pickle checkpoints are refused for security reasons. Loading a non-H3 upscale model may error."),
+                               tooltip="The H3 latent upscale model file in the latent_upscale_models folder (e.g. minimax_h3_latent_upscaler_3d_*.safetensors, minimax_h3_latent_upscaler_2d_conv_v1*.safetensors, or steppe_h3_video_*.safetensors). Only .safetensors is accepted - .pth/.pt/.ckpt pickle checkpoints are refused for security reasons. Loading a non-H3 upscale model may error."),
                 io.Int.Input("width", default=1280, min=64, max=4096, step=32,
                              tooltip="Target overall pixel width of the upscaled frame (snapped to a multiple of 32, the H3 upscaler's required grid). Must match the conditioning's generation size."),
                 io.Int.Input("height", default=704, min=64, max=4096, step=32,
@@ -1015,6 +1027,12 @@ class MMH3LatentUpscaleWithModelParams(io.ComfyNode):
                                  tooltip="Whether to offload the H3 upscale model to CPU (freeing GPU VRAM) right after upscaling. Default on keeps the low-VRAM behaviour; turn it off to keep the model resident on the device so the next chunk skips the re-upload and runs faster."),
                 io.Int.Input("sharpness", default=1, min=1, max=6, step=1,
                              tooltip="Sharpness tier (1-6) of the 2D upscaler checkpoints; tier 1 is the neutral/default. Ignored by 3D checkpoints, which have no tier branch."),
+                io.Float.Input("steppe_hff", default=-1.0, min=-1.0, max=1.0, step=0.01,
+                               tooltip="Steppe upscaler checkpoints only: target high-frequency detail (hff, 0-1). -1 = the model's null embedding (recommended default). Ignored by the 3D/2D conv upscalers."),
+                io.Int.Input("steppe_2x_frame_pass", default=0, min=0, max=3, step=1,
+                             tooltip="Steppe only: how many frame-rate passes to run after the clip is sampled and stitched (0 = off, 1 = 2x, 2 = 4x, ...). Each pass roughly doubles the frame count and the runtime; the result has ~1.96x pixel frames per pass (2+5n latent layout), so scale the video fps by the factor printed in the console to keep the duration. Audio is unchanged. Pass 2+ interpolates between generated frames and is experimental; the doubled latent must be VAE-decoded, not re-sampled. Ignored by 3D/2D conv checkpoints."),
+                io.Int.Input("steppe_2x_frame_window", default=22, min=0, max=512, step=1,
+                             tooltip="Steppe 2x frame only: source latent frames per window (22 by default; 0 = the whole clip in one pass). This is the temporal budget of the frame-rate pass only - unrelated to the sampling chunk_length (pixel frames). Lower it to cap VRAM on long or high-resolution clips; the runtime snaps window ends to the H3 2+5n grid on its own."),
             ],
             outputs=[
                 H3_UPSCALE_PARAM.Output("latent_upscale_param",
@@ -1024,7 +1042,8 @@ class MMH3LatentUpscaleWithModelParams(io.ComfyNode):
 
     @classmethod
     def execute(cls, model_name, width, height, device, precision, offload_model,
-                sharpness=1) -> io.NodeOutput:
+                sharpness=1, steppe_hff=-1.0, steppe_2x_frame_pass=0,
+                steppe_2x_frame_window=22) -> io.NodeOutput:
         width = int(round(width / 32.0)) * 32
         height = int(round(height / 32.0)) * 32
         param = {
@@ -1035,6 +1054,9 @@ class MMH3LatentUpscaleWithModelParams(io.ComfyNode):
             "precision": precision,
             "offload_model": offload_model,
             "sharpness": int(sharpness),
+            "steppe_hff": float(steppe_hff),
+            "steppe_2x_frame_pass": int(steppe_2x_frame_pass),
+            "steppe_2x_frame_window": int(steppe_2x_frame_window),
         }
         return io.NodeOutput(param)
 
@@ -1637,6 +1659,34 @@ class MMH3UltimateUpscale(io.ComfyNode):
         if hasattr(model, "clone_base_uuid"):
             comfy.model_management.unload_model_and_clones(model, unload_additional_models=False)
             comfy.model_management.soft_empty_cache()
+
+        # Optional Steppe frame-rate passes on the stitched clip. They have to run
+        # after sampling: the increased frame count is no longer on H3's native
+        # time grid (audio packing, keyframe/time bookkeeping), so the result may
+        # be VAE-decoded but must not be re-sampled. Audio is untouched, so the
+        # clip keeps its duration and only the frame rate goes up.
+        steppe_passes = 0 if latent_upscale_param is None else int(
+            latent_upscale_param.get("steppe_2x_frame_pass", 0) or 0)
+        if steppe_passes > 0:
+            if steppe_passes > 1 and not int(latent_upscale_param.get("steppe_2x_frame_window", 0) or 0):
+                print("[MMH3-UltimateUpscale] WARNING: chained frame passes with "
+                      "steppe_2x_frame_window=0 run the whole clip in one window; set it to "
+                      "~22-32 to keep VRAM in check.")
+            t_in = int(acc_v.shape[2])
+            acc_v = upscale_temporal_latent(acc_v, latent_upscale_param)
+            t_out = int(acc_v.shape[2])
+            f_in, f_out = frames_for_tokens(t_in), frames_for_tokens(t_out)
+            fps_scale = f_out / max(f_in, 1)
+            print(f"[MMH3-UltimateUpscale] Steppe 2x frame x{steppe_passes}: {t_in} -> {t_out} "
+                  f"latent frames ({f_in} -> {f_out} pixel frames). Multiply the source fps by "
+                  f"{fps_scale:.4f} to keep the duration (24 -> {24 * fps_scale:.2f}).")
+            segments_debug.append({
+                "stage": "steppe_2x_frame",
+                "passes": steppe_passes,
+                "latent_frames": [t_in, t_out],
+                "pixel_frames": [f_in, f_out],
+                "fps_scale": fps_scale,
+            })
 
         # If the upscaler was kept resident for the full pass, unload it once now
         if keep_upscaler_resident and latent_upscale_param is not None:
