@@ -10,7 +10,8 @@ MiniMax H3 生成的视频是一个"嵌套潜变量"——把 24 通道的视频
 
 ## 更新信息
 
-- **20261125 - 添加minimax_h3_latent_upscaler_2d_conv_v1的支持**。
+- **20261208 - 添加对 Steppe H3 视频生成式放大器（2 倍）的支持。** 运行时内置在 `steppe_vendor/`，只需下载 `steppe_h3_video_*.safetensors`；参数节点新增 `steppe_hff`，以及采样后帧率翻倍用的 `steppe_2x_frame_pass` / `steppe_2x_frame_window`。
+- **20261125 - 添加minimax_h3_latent_upscaler_2d_conv_v1的支持。
 - **20260923 - 添加新节点MMH3 Tiled Diffusion (Experimental).** 它可以用来取代空间分割，几乎没有接缝瑕疵。
 - **20260905 - latent 放大模型现在只支持 `.safetensors`。** 不再列出、也不再加载 `.pth` / `.pt` / `.ckpt` 等 pickle 格式：`torch.load()` 加载 pickle 权重时可以执行任意代码，而在 torch < 2.6 上 `weights_only=True` 也并非可靠防护（[CVE-2025-32434](https://nvd.nist.gov/vuln/detail/CVE-2025-32434)）。如果你之前在用 `minimax_h3_latent_upscaler_3d_fp32.pth`，请按下方[放大模型格式](#放大模型格式仅支持-safetensors)转换一次，或改用 fp16 / bf16 的 `.safetensors` 版本。扫描逻辑同时改为遍历所有已注册的 `latent_upscale_models` 目录（含 `extra_model_paths.yaml`），而不再只看第一个。
 - **20260831 - 整理代码结构，修复bugs，添加一些新功能。** 添加`dynamic fade`改善多步数下接缝过渡，添加`brightness match`改善亮度闪烁问题。
@@ -24,8 +25,9 @@ MiniMax H3 生成的视频是一个"嵌套潜变量"——把 24 通道的视频
 - **显存有限也能放大长时间、高分辨率视频。** 这是本节点的核心设计目标：时间分块让任意长的视频都能放进显存，空间分块让任意高的分辨率都能放进显存，且同一时刻只采样一个 tile——因此无论视频多长、输出分辨率多高，峰值显存都只占"一个 tile"。
 - **单节点，全流程。** 时间分块（外循环）、可选的 latent 放大、空间分块（内循环）、逐块扩散采样、空间拼接与时间拼接，全部由一个 `MMH3 Ultimate Upscale` 节点驱动。
 - **支持长视频的时间分块。** 长片段被切成带重叠的时间块，逐块独立处理后再拼回。
-- **每块两种放大方式：**
-  - **H3 3D 模型放大**（`MMH3 Latent Upscale with Model Params`）——使用 `latent_upscale_models` 目录下的 `minimax_h3_latent_upscaler_3d_*.safetensors` 权重（H3 3D 放大模型）。
+- **每块三种放大方式：**
+  - **H3 卷积模型放大**（`MMH3 Latent Upscale with Model Params`）——使用 `latent_upscale_models` 目录下的 `minimax_h3_latent_upscaler_3d_*.safetensors` 或 `minimax_h3_latent_upscaler_2d_conv_v1*.safetensors`。3D/2D 架构与 2D 锐度档位均由权重自动识别。
+  - **Steppe 生成式放大**（同一个参数节点）——使用 `steppe_h3_video_*.safetensors`。Steppe 是 259M 的 flow transformer，靠"生成"补细节而不是卷积；只支持 **2 倍**步进（4x/8x 为链式 2 倍），无需 prompt，运行时已内置在 `steppe_vendor/`，只需下载权重。`steppe_hff`（-1 = 空条件）控制目标高频强度。
   - **无模型插值放大**（`MMH3 Latent Upscale Params`）——仅对视频 latent 做空间插值（nearest / bilinear / area / bicubic），无需额外模型，音频保持不变。等价于 ComfyUI 的 *Upscale Latent* 节点，但保留嵌套的 AV 结构。
 - **空间分块，显存可控。** 每个时间块再切成 tile，同一时刻只采样一个 tile，因此峰值显存只占"一个 tile"，而非整帧。
 - **音频完整保留。** latent 中的音频部分在每一块、每一次拼接中都原样携带，从不重新采样。
@@ -109,7 +111,7 @@ T(分块)     ≈ 分片数 × 单片FLOPs / GPU算力           ← 受算力�
 | **MMH3 Ultimate Upscale** | 主节点，运行整个流程。输入：`latent`、`conditioning`、`model`、`noise`、`sampler`、`sigmas`、可选 `negative` + `cfg`，以及三个可选参数输入。 |
 | **MMH3 Temporal Split Params** | `chunk_length`（像素帧，17 的倍数）、`temporal_overlap`（17 的倍数）、`anchor_strength`。 |
 | **MMH3 Spatial Split Params** | `tile_width` / `tile_height`（像素，32 的倍数）、`spatial_w_overlap` / `spatial_h_overlap`（像素，32 的倍数）、`fade_width` / `fade_height`（接缝遮罩淡变）、`min_tile_size`、`overlap_mode`、`overlap_blend`。 |
-| **MMH3 Latent Upscale with Model Params** | H3 3D 模型放大：`model_name`、`width`、`height`（吸附到 32 的倍数）、`device`、`precision`。 |
+| **MMH3 Latent Upscale with Model Params** | H3 卷积 / Steppe 模型放大：`model_name`、`width`、`height`（吸附到 32 的倍数）、`device`、`precision`、`sharpness`（2D 卷积锐度档位 1-6）、`steppe_hff`（仅 Steppe，-1 = 空条件）、`steppe_2x_frame_pass`（0-3，采样后插帧趟数）、`steppe_2x_frame_window`（默认 22，0 = 整段）。 |
 | **MMH3 Latent Upscale Params** | 无模型插值：`method`、`width`、`height`（吸附到 32 的倍数）。 |
 
 ### 典型工作流
@@ -139,6 +141,16 @@ safetensors.torch.save_file(sd, 'model.safetensors')
 
 如果 `weights_only=True` 报错，说明这个文件不是纯 state dict，不应被信任——不要靠改回 `weights_only=False` 来绕过。仍留在目录里被忽略的文件，会在启动时打印到控制台。
 
+### Steppe 放大器（仅 2 倍）
+
+`steppe_h3_video_259M_4step.safetensors`（或更慢的 `_base` 版本）来自 [TensorForger/Steppe-H3-Video](https://huggingface.co/TensorForger/Steppe-H3-Video)，同样放进 `latent_upscale_models`，用同样的方式选择。运行时已内置在 `steppe_vendor/`，不需要再安装第二个插件。
+
+- `width` / `height` 必须正好是源尺寸的 **2 倍**（4x/8x 会以链式 2 倍执行）；其它比例会直接报错并提示。
+- `steppe_2x_frame_pass`（0-3）在整段**采样并拼接完成之后**把插帧 pass 执行 N 次：1 次 = 2 倍帧率，2 次 = 4 倍，3 次 = 8 倍。放在采样后是刻意的：帧数翻倍后 latent 已不在 H3 的原生时间网格上（音频 token 打包、分块/关键帧索引都依赖它），因此结果只能 VAE 解码、不能再采样。每趟输出像素帧约为输入的 1.96 倍（`2+5n` 结构），需按控制台打印的累计系数调整输出 fps（1 趟：124 → 243 帧，24 → 47.03）；音频不变。第 2 趟起是在生成帧之间插值（训练分布之外），属实验性用法，耗时约每趟翻倍。
+- `steppe_2x_frame_window` 控制这些插帧前向每个窗口的源 latent 帧数（默认 22；0 = 整段一次）；长片或高分辨率可再调小。窗口末端会自动对齐到 `2 + 5n` 网格。
+- 空间放大按时间块调用，因此 Steppe 只看到当前 chunk 内部的帧；块间重叠仍由本插件的交叉淡化 / 冻结蒙版拼接处理。
+- Steppe 是"生成式"补细节，空间放大之后建议接低噪声精修（例如 2 步 `0.7` 档），而不是完整 3 步重采样，否则它的细节会被重画。
+
 ---
 
 ## 参考项目
@@ -147,18 +159,21 @@ safetensors.torch.save_file(sd, 'model.safetensors')
 
 - **Latent 分割（时间 / 空间分块、锚定、拼接逻辑）：**  
   https://github.com/bbaudio-2025/Comfyui-MiniMax-H3-LatentSplit
-- **Latent 模型放大（H3 3D 放大模型权重与推理）：**  
+- **Latent 模型放大（H3 3D/2D 放大模型权重与推理）：**  
   https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler
+- **Steppe 生成式 latent 放大（运行时内置在 `steppe_vendor/`）：**  
+  https://github.com/TensorForger/ComfyUI-Steppe · 权重：https://huggingface.co/TensorForger/Steppe-H3-Video
 - **Tiled diffusion (spatial):**
   https://github.com/shiimizu/ComfyUI-TiledDiffusion
 
-其中 H3 3D 放大模型的网络代码与归一化统计量改编自第二个项目；时间/空间分块、锚定与拼接逻辑沿用第一个项目。
+其中 H3 卷积放大模型的网络代码与归一化统计量改编自第二个项目；时间/空间分块、锚定与拼接逻辑沿用第一个项目。`steppe_vendor/steppe` 是 Steppe 运行时的原样副本（MIT，见 `steppe_vendor/PROVENANCE.txt`）。
 
 ---
 
 ## Licence
 
 tiled diffusion相关代码参考自它的原始仓库，其许可为GPLv3协议.  
+内置的 `steppe_vendor/steppe` 运行时为 MIT（上游 ComfyUI-Steppe）.  
 其余许可为MIT协议.
 
 ---
