@@ -1,23 +1,35 @@
 {
   "MMH3LatentUpscaleWithModelParams": {
     "display_name": "MMH3 潜空间放大（模型参数）",
-    "description": "为 'MMH3 Ultimate Upscale' 节点打包 H3 潜空间放大设置。使用 latent_upscale_models 文件夹中的 minimax_h3_latent_upscaler_3d 或 minimax_h3_latent_upscaler_2d 检查点（非标准 LatentUpscale 加载器——H3 权重与其支持的架构不匹配），架构（3D/2D）由权重自动识别。仅接受 .safetensors 检查点；.pth 等 pickle 格式加载时可执行任意代码，因此被拒绝。",
+    "description": "为 'MMH3 Ultimate Upscale' 节点打包 H3 潜空间放大设置。使用 latent_upscale_models 文件夹中的 minimax_h3_latent_upscaler_3d / _2d conv 检查点，或 Steppe H3 视频模型（steppe_h3_video_*）（非标准 LatentUpscale 加载器——H3 权重与其支持的架构不匹配），架构（3D/2D conv 或 Steppe 生成式）由权重自动识别；Steppe 需要安装 ComfyUI-Steppe 运行时，且只支持 2 倍步进。仅接受 .safetensors 检查点；.pth 等 pickle 格式加载时可执行任意代码，因此被拒绝。",
     "inputs": {
       "model_name": {
         "name": "模型名称",
-        "tooltip": "latent_upscale_models 文件夹中的 H3 潜空间放大模型文件（如 minimax_h3_latent_upscaler_3d_*.safetensors 或 minimax_h3_latent_upscaler_2d_conv_v1*.safetensors）。仅接受 .safetensors——出于安全考虑，.pth/.pt/.ckpt 等 pickle 检查点一律拒绝。加载非 H3 放大模型可能报错。"
+        "tooltip": "latent_upscale_models 文件夹中的 H3 潜空间放大模型文件（如 minimax_h3_latent_upscaler_3d_*.safetensors、minimax_h3_latent_upscaler_2d_conv_v1*.safetensors 或 steppe_h3_video_*.safetensors）。仅接受 .safetensors——出于安全考虑，.pth/.pt/.ckpt 等 pickle 检查点一律拒绝。加载非 H3 放大模型可能报错。"
       },
       "width": {
         "name": "宽度",
-        "tooltip": "放大后整体画面（每帧）的目标像素宽度。吸附为 32 的倍数（即 H3 放大器的必需网格）。必须与 conditioning 的生成尺寸一致。"
+        "tooltip": "放大后整体画面（每帧）的目标像素宽度。吸附为 32 的倍数（即 H3 放大器的必需网格）。必须与 conditioning 的生成尺寸一致。Steppe 模型只能 2 倍步进（可链式 4x/8x），目标必须是源尺寸的整数二次幂倍。"
       },
       "height": {
         "name": "高度",
-        "tooltip": "放大后整体画面（每帧）的目标像素高度。吸附为 32 的倍数（即 H3 放大器的必需网格）。必须与 conditioning 的生成尺寸一致。"
+        "tooltip": "放大后整体画面（每帧）的目标像素高度。吸附为 32 的倍数（即 H3 放大器的必需网格）。必须与 conditioning 的生成尺寸一致。Steppe 模型只能 2 倍步进（可链式 4x/8x），目标必须是源尺寸的整数二次幂倍。"
       },
       "sharpness": {
         "name": "锐度档位",
         "tooltip": "2D 放大器检查点的锐度档位（1-6），默认 1 为规范零点。3D 检查点没有档位分支，此参数被忽略。"
+      },
+      "steppe_hff": {
+        "name": "Steppe 高频强度",
+        "tooltip": "仅 Steppe 检查点生效：目标高频细节强度（hff，0-1）。-1 表示使用模型空条件（推荐默认值）。3D/2D 卷积放大器忽略此参数。"
+      },
+      "steppe_2x_frame_pass": {
+        "name": "Steppe 插帧趟数",
+        "tooltip": "仅 Steppe 检查点生效：整段采样并拼接完成后执行多少次帧率翻倍（0 = 关闭，1 = 2 倍，2 = 4 倍，3 = 8 倍，上限 3）。每多一趟，帧数与耗时大致翻倍；受 2+5n latent 结构影响，每趟输出像素帧约为输入的 1.96 倍，需按控制台打印的累计系数调整输出 fps 以保持时长；音频不变。第 2 趟起是在生成帧之间插值（训练分布之外），属实验性用法；翻倍后的 latent 只能解码，不能再次采样。3D/2D 卷积放大器忽略此参数。"
+      },
+      "steppe_2x_frame_window": {
+        "name": "Steppe 插帧窗口",
+        "tooltip": "仅 Steppe 2 倍插帧生效：每个窗口包含的源 latent 帧数（默认 22；0 = 整段一次前向）。只影响插帧这一步的时域预算，与采样阶段的 chunk_length（像素帧）无关。长片或高分辨率时可调小以降低显存；运行时会自动把窗口末端对齐到 H3 的 2+5n 网格。"
       }
     },
     "outputs": {
