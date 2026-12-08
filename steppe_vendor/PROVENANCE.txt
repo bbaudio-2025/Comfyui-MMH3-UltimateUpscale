@@ -1,0 +1,18 @@
+Vendored copy of the `steppe` runtime package
+=============================================
+
+Source : https://github.com/TensorForger/ComfyUI-Steppe
+Path   : steppe/  (copied verbatim, no local modifications)
+Version: 1.4.1 (main branch snapshot, 2026-12-08)
+Licence: MIT (see LICENSE in this folder)
+
+Why vendored: the H3 video upscaler weights are pure tensors; running them needs
+this package (network, sampling loop, latent-space rules, hff). Bundling it lets
+the plugin use steppe_h3_video_*.safetensors without installing a second
+custom node.
+
+Updating: replace the whole `steppe/` folder with the same folder from a newer
+upstream release (keep the package name and layout intact), then re-check
+`Comfyui-MMH3-UltimateUpscale/nodes/h3_latent_upscaler.py` for the small API
+surface it uses: `load_upscaler_file(path, dtype=...)`, `SteppeUpscaler.upscale`,
+`UpscaleSettings`.
