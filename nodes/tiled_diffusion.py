@@ -248,6 +248,31 @@ class _H3TiledDiffusionImpl:
         return out
 
 
+def make_step_tiler(tile_w, tile_h, overlap_w, overlap_h, method="gaussian"):
+    """Build the per-step spatial tiler used INSIDE a temporal window.
+
+    'MMH3 Ultimate Upscale's temporal 'tiled diff' mode samples
+    the whole clip in one run, so the chunked spatial split (tiles sampled one at
+    a time to completion, overlap strips frozen) cannot run there - every window
+    would have to sample to completion, which is the two-run problem again. What
+    nests instead is the per-step spatial tiler this module already owns: each
+    time window is cut into spatial tiles inside the caller's forward.
+
+    Sizes arrive in PIXELS (the 'MMH3 Spatial Split Params' values) and are
+    converted to latent units on the 2-token / 32-px patch grid. The tiler carries
+    ONE overlap for both axes, so the smaller of the two configured overlaps is
+    used - an axis can then be blended slightly less than asked, never more than
+    the tile can pay for."""
+    tw = int(tile_w) // 16
+    th = int(tile_h) // 16
+    if tw < 2 or th < 2:
+        raise ValueError("spatial tile size must be at least 32x32 pixels for "
+                         "per-step tiling, got %dx%d" % (int(tile_h), int(tile_w)))
+    ov = min(int(overlap_w) // 16, int(overlap_h) // 16)
+    ov = max(0, min(ov, min(tw, th) - 2))
+    return _H3TiledDiffusionImpl(method, th, tw, ov)
+
+
 class MMH3TiledDiffusion(io.ComfyNode):
     """Patch an H3 model for per-step spatial Tiled Diffusion sampling."""
 
