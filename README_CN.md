@@ -10,6 +10,7 @@ MiniMax H3 生成的视频是一个"嵌套潜变量"——把 24 通道的视频
 
 ## 更新信息
 
+- **20261212 - MMH3 Temporal Split Params添加更多选项.** 现在你可以在时序分块里使用tiled diff了，避免劣化累积.
 - **20261208 - 添加对 Steppe H3 视频生成式放大器（2 倍）的支持。** 运行时内置在 `steppe_vendor/`，只需下载 `steppe_h3_video_*.safetensors`；参数节点新增 `steppe_hff`，以及采样后帧率翻倍用的 `steppe_2x_frame_pass` / `steppe_2x_frame_window`。
 - **20261125 - 添加minimax_h3_latent_upscaler_2d_conv_v1的支持。
 - **20260923 - 添加新节点MMH3 Tiled Diffusion (Experimental).** 它可以用来取代空间分割，几乎没有接缝瑕疵。
