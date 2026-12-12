@@ -10,6 +10,7 @@ MiniMax H3 generates video as a nested latent that bundles 24-channel video **an
 
 ## Changelog
 
+- **20261212 - Add more options in MMH3 Temporal Split Params.** You can use tiled diff in temporal split now, It can prevent the accumulation of quality degradation.
 - **20261208 - Add support for the Steppe H3 video generative upscaler (2x).** Its runtime is vendored under `steppe_vendor/`, so only `steppe_h3_video_*.safetensors` has to be downloaded; the params node gains `steppe_hff`, plus `steppe_2x_frame_pass` / `steppe_2x_frame_window` for the post-sampling frame-rate passes.
 - **20261125 - Add support for minimax_h3_latent_upscaler_2d_conv_v1**.
 - **20260923 - Add new node MMH3 Tiled Diffusion (Experimental).** It can be used to replace spatial split, basically without any seam defects.
