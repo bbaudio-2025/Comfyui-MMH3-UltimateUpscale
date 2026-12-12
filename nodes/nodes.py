@@ -47,6 +47,14 @@ from comfy_api.latest import io
 from .h3_latent_upscaler import (_compute_upscale_target, _scan_models, upscale_temporal,
                                  upscale_video, unload_upscale_model)
 
+from .shot_cuts import (CUT_MIN_SHOT_FRAMES_DEFAULT, CUT_THRESHOLD_DEFAULT,
+                        find_cuts)
+from .temporal_tile import (MODE_STANDARD, OVERLAP_CHAINED, OVERLAP_MODE_DEFAULT,
+                            OVERLAP_MODES, TEMPORAL_MODES, install_temporal_tiling,
+                            is_tiled_mode, method_of, normalize_mode,
+                            normalize_overlap_mode, overlap_tokens)
+from .tiled_diffusion import make_step_tiler
+
 try:
     from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
 except Exception:
@@ -140,6 +148,66 @@ def snap_frame_boundary(f, max_tokens, phase=None):
         if d < best_d:
             best_k, best_f, best_d = k, acc, d
     return best_k, best_f
+
+
+def cut_segments(video, tv, chunk_length, overlap, cut_threshold, min_shot_frames):
+    """`compute_segments` with the interior seams placed on the detected shot cuts.
+
+    'auto split' (see shot_cuts.py): the timeline is cut at every shot cut
+    first, and each region between two cuts is then split by the ordinary even
+    split. So a seam that CAN be put on a cut is - the two sides are different
+    shots, nothing has to line up across it, and the band there is empty - while
+    every other seam is still a same-shot seam with the widget's overlap.
+
+    Returns `(bounds, frame_count, cut_seams)`: the same bounds tuple
+    `compute_segments` returns, plus the set of video-token positions that are
+    CUT seams. A chunk opening on a cut seam must not be anchored: there is
+    nothing on the other side of a cut to keep, and pinning its frame 0 to the
+    old shot's last frame would drag the old picture into the new one.
+
+    No cut (or a cut too close to an end to carry a seam) leaves the even split
+    untouched, which is exactly what 'standard' does - the log says why.
+    """
+    cuts = find_cuts(video, threshold=cut_threshold,
+                     min_shot_frames=min_shot_frames,
+                     tag="[MMH3-UltimateUpscale]")
+    heads = []
+    for c in cuts:
+        h = int(c["head"])
+        if h < 5 or h > tv - 5:
+            continue                      # needs a piece on both sides
+        if heads and h < heads[-1] + 5:
+            continue                      # two cuts on one group: keep the first
+        heads.append(h)
+    if not heads:
+        bounds, frame_count = compute_segments(tv, chunk_length, overlap)
+        return bounds, frame_count, set()
+
+    # every head is on the 5-token grid, so a region can be split in its own
+    # coordinates and shifted back: frame counts are additive across a group
+    edges = [0] + heads + [tv]
+    bounds = []
+    for a, b in zip(edges, edges[1:]):
+        if b - a < 5:
+            continue
+        part, _fc = compute_segments(b - a, chunk_length, overlap)
+        for k0, _f0, k1, _f1 in part:
+            bounds.append((k0 + a, frames_for_tokens(k0 + a),
+                           k1 + a, frames_for_tokens(k1 + a)))
+    frame_count = frames_for_tokens(tv)
+    if not bounds or bounds[0][0] != 0 or bounds[-1][2] != tv:
+        # the regions tile [0, tv) exactly by construction; a bounds list that
+        # does not cover the clip must never reach the sampler
+        print("[MMH3-UltimateUpscale] auto split: the cut seams did not cover "
+              "the clip - falling back to the even split")
+        bounds, frame_count = compute_segments(tv, chunk_length, overlap)
+        return bounds, frame_count, set()
+    print("[MMH3-UltimateUpscale] auto split: %d shot cut(s) -> %d piece(s); "
+          "seams at token(s) %s butt on the cuts (no band, no anchor) and every "
+          "other seam keeps %d frames of overlap"
+          % (len(heads), len(bounds), heads, overlap))
+    return bounds, frame_count, set(heads)
+
 
 
 def is_h3_av_latent(samples):
@@ -988,6 +1056,74 @@ def spatial_process(chunk_v, chunk_a, cond, sp, model, noise, sampler, sigmas, n
     return acc_v, tile_info
 
 
+def temporal_tiled_process(video, audio, cond, bounds, sp, lat_param, model, noise,
+                           sampler, sigmas, negative, cfg, tile_cfg, shift,
+                           keep_upscaler_resident):
+    """One sampling run over the WHOLE clip, cut into temporal windows per step.
+
+    The chunk loop samples each chunk to completion, so two runs meet - with
+    different information - in every overlap band. Here the clip stays ONE latent:
+    it is upscaled once, conditioned once (no per-chunk re-anchoring, no seam
+    anchor), and sampled through a model wrapper that slices the packed AV
+    sequence into the SAME spans the chunk loop would have used (`bounds`) on
+    every denoising step. `tile_cfg` / `shift` come from temporal_tile.py, which
+    also documents the overlap rules and the 'chained' handoff.
+
+    `sp` (the spatial split bundle) keeps its meaning - tile the space - but the
+    tiles are now cut inside each time window, every step, instead of being
+    sampled to completion one at a time. Returns (video, audio, info).
+    """
+    frame_count = frames_for_tokens(video.shape[2])
+    chunk_v = video
+    if lat_param is not None:
+        use_model = "model_name" in lat_param
+        if (use_model and not keep_upscaler_resident
+                and str(lat_param["device"]) == "cuda" and hasattr(model, "clone_base_uuid")):
+            # the upscaler is on the GPU during the resize; offload the diffusion
+            # model so they don't reside simultaneously (same rule as the loop)
+            comfy.model_management.unload_model_and_clones(model, unload_additional_models=False)
+            comfy.model_management.soft_empty_cache()
+        chunk_v, _, _ = upscale_latent(video, lat_param)
+
+    cond_full = reanchor_conditioning(cond, 0, frame_count,
+                                      (int(chunk_v.shape[3]), int(chunk_v.shape[4])))
+
+    inner = None
+    if sp is not None:
+        inner = make_step_tiler(sp["tile_width"], sp["tile_height"],
+                                sp["spatial_w_overlap"], sp["spatial_h_overlap"])
+        print("[MMH3-UltimateUpscale] spatial split runs INSIDE each time window "
+              "as per-step spatial tiling (%dx%d px tiles, overlap h=%d w=%d px); "
+              "the chunked spatial knobs (fade / overlap blend / masked-area "
+              "noise / brightness match / dynamic fade) do not apply in this mode"
+              % (int(sp["tile_height"]), int(sp["tile_width"]),
+                 int(sp["spatial_h_overlap"]), int(sp["spatial_w_overlap"])))
+
+    windows = [(int(b[0]), int(b[2])) for b in bounds]
+    patched = install_temporal_tiling(model, tile_cfg, windows, inner=inner,
+                                      shift=shift)
+    piece = {"samples": comfy.nested_tensor.NestedTensor((chunk_v, audio))}
+    out = sample_piece(piece, cond_full, patched, noise, sampler, sigmas, negative, cfg)
+    # Audio stays FROZEN, exactly like the chunked path: the accumulator there
+    # takes the chunk's own audio (`chunk_a`) rather than the sampler's, because
+    # this node re-samples the PICTURE and the audio is one continuous stream
+    # across the whole clip. So the sampled audio is dropped here too - the
+    # windows still carry it (the H3 packed sequence is audio-visual, and a window
+    # without audio rows would be a different model input), but nothing of it
+    # reaches the output.
+    info = {
+        "mode": tile_cfg["mode"],
+        "overlap_mode": tile_cfg["overlap_mode"],
+        "boundary_shift": bool(shift),
+        "windows": windows,
+        "window_frames": [[frames_for_tokens(k0), frames_for_tokens(k1)]
+                          for k0, k1 in windows],
+        "spatial_tiled_inside": inner is not None,
+    }
+    return out.tensors[0], audio, info
+
+
+
 # ---------------------------------------------------------------------------
 # parameter nodes
 # ---------------------------------------------------------------------------
@@ -1118,39 +1254,99 @@ class MMH3TemporalSplitParams(io.ComfyNode):
             display_name="MMH3 Temporal Split Params",
             category="model/latent/minimax",
             description=(
-                "Bundle the temporal split settings for the 'MMH3 Ultimate Upscale' "
-                "node: how the input latent is cut into overlapping time chunks "
-                "(outer loop) and how seams are anchored."
+                "Bundle the temporal settings for the 'MMH3 Ultimate Upscale' "
+                "node: which temporal mechanism runs ('standard' samples the "
+                "chunks one at a time, 'tiled diff' samples the whole clip once "
+                "with per-step time windows), how it is cut (chunk_length / "
+                "temporal_overlap), and the seam rules of the chosen mode."
             ),
-            search_aliases=["h3 temporal params", "temporal split param", "time split"],
+            search_aliases=["h3 temporal params", "temporal split param", "time split",
+                            "temporal tile"],
             inputs=[
+                # The mechanism switch comes first, then the numbers every mode
+                # reads (chunk_length / temporal_overlap), then each mode's own
+                # widgets: the hidden ones are hidden below the shared ones, so the
+                # panel never pulls a widget up when a mode changes. NOTE the order
+                # change (the switch used to follow the three old widgets):
+                # ComfyUI serializes widget values positionally, so a workflow
+                # saved before this order existed needs its chunk_length /
+                # temporal_overlap checked once.
+                io.Combo.Input("temporal_tile_mode", options=list(TEMPORAL_MODES),
+                               default=MODE_STANDARD,
+                               tooltip="The temporal mechanism. 'standard' (default): cut the clip into chunks and SAMPLE each one to completion, cross-fading the neighbours afterwards - the node's historical behaviour. 'tiled diff': ONE sampling run over the whole clip, where every denoising step slices it into the same windows and combines the window predictions with the overlap rule below, so every window sees the same x_t and the seams stop being a disagreement between two runs."),
                 io.Int.Input("chunk_length", default=136, min=17, max=100000, step=17,
-                             tooltip="Target pixel frames per chunk (at 24 fps). MUST be a multiple of 17 (one keyframe grid step). 136 = ~5.7s, 153 = ~6.4s."),
+                             tooltip="Target pixel frames per piece (at 24 fps). MUST be a multiple of 17 (one keyframe grid step). 136 = ~5.7s, 153 = ~6.4s. In 'tiled diff' this is the WINDOW length: the longest stretch one forward pass attends over."),
                 io.Int.Input("temporal_overlap", default=17, min=0, max=100000, step=17,
-                             tooltip="Pixel frames of overlap between consecutive chunks. MUST be a multiple of 17; recommended 17. Must be smaller than chunk_length."),
+                             tooltip="Pixel frames of overlap between consecutive pieces. MUST be a multiple of 17; recommended 17. Must be smaller than chunk_length. In 'standard' it is the cross-faded band; in 'tiled diff' it is the band two windows share (blended, or handed over when the overlap rule is 'chained')."),
                 io.Float.Input("anchor_strength", default=0.999, min=0.0, max=1.0, step=0.01,
-                               tooltip="How much of the previous chunk's re-sampled boundary the frozen frame-0 anchor keeps: 1.0 = exact content, 0.999 = model default, 0.0 = no anchoring."),
+                               tooltip="'standard' only: how much of the previous chunk's re-sampled boundary the frozen frame-0 anchor keeps: 1.0 = exact content, 0.999 = model default, 0.0 = no anchoring. Ignored by 'tiled diff' (one run, so there is no seam to pin) and by a seam placed on a detected shot cut."),
+                io.Boolean.Input("auto_split", default=False,
+                                 tooltip="'standard' only: place the chunk seams on the SHOT CUTS a detector finds in the input latent instead of wherever an even split lands. A cut is the one seam that costs nothing to hide (the two sides are different shots, so nothing has to line up), and a seam placed on one gets no overlap band and no frame-0 anchor. No cut found -> the even split, unchanged."),
+                io.Float.Input("cut_threshold", default=CUT_THRESHOLD_DEFAULT,
+                               min=1.5, max=50.0, step=0.5,
+                               tooltip="'auto split' only: how many times the clip's OWN median step a run of boundaries has to be before a seam is placed on it. A real shot cut reads 7-9x on edited footage and 2-3x on generated footage; a quiet clip's strongest step reads 1.3x. A second, absolute gate runs with it (pooled-layout correlation under r 0.85 is a cut whatever this says)."),
+                io.Int.Input("cut_min_shot_frames", default=CUT_MIN_SHOT_FRAMES_DEFAULT,
+                             min=5, max=1000, step=17,
+                             tooltip="'auto split' only: the shortest shot worth a seam, in PIXEL FRAMES, measured on BOTH sides of a candidate cut - and the minimum spacing between two seams. 34 (default) = two 17-frame groups."),
+                io.Combo.Input("tiled_overlap_mode", options=list(OVERLAP_MODES),
+                               default=OVERLAP_MODE_DEFAULT,
+                               tooltip="'tiled diff' only: how the rows two windows share are decided. 'overlap-linear' (default): 1 outside the band, a linear 0->1 / 1->0 ramp inside it, so only the shared rows are blended. 'flat': plain average, so two renditions sit at 50/50 in every band. 'gaussian': a smooth falloff over the whole window. 'pyramid': the integer distance from the nearest window edge (a triangle peaking in the middle). 'relative': the native 'relative' bias (the same triangle, normalized per row and accumulated as a running average - with static windows it matches 'pyramid'). 'chained': nothing is averaged - every row keeps the prediction of the EARLIEST window covering it and the band is split between its two owners at the midpoint, so there is no second rendition to double up (this used to be the separate 'chained diff' mode)."),
+                io.Boolean.Input("tiled_boundary_shift", default=False,
+                                 tooltip="'tiled diff' only: move the interior window boundaries by up to two 17-frame groups from step to step (van der Corput order) so the boundary bias is averaged over the trajectory instead of landing on the same frames every step. The band keeps its width; only the first and last window change length. Ignored when the windows leave no room to move."),
             ],
             outputs=[
                 H3_TEMPORAL_PARAM.Output("temporal_split_param",
-                                         tooltip="Temporal split settings consumed by 'MMH3 Ultimate Upscale'."),
+                                         tooltip="Temporal settings consumed by 'MMH3 Ultimate Upscale'."),
             ],
         )
 
     @classmethod
-    def execute(cls, chunk_length, temporal_overlap, anchor_strength) -> io.NodeOutput:
+    def execute(cls, temporal_tile_mode=MODE_STANDARD, chunk_length=136,
+                temporal_overlap=17, anchor_strength=0.999, auto_split=False,
+                cut_threshold=CUT_THRESHOLD_DEFAULT,
+                cut_min_shot_frames=CUT_MIN_SHOT_FRAMES_DEFAULT,
+                tiled_overlap_mode=OVERLAP_MODE_DEFAULT,
+                tiled_boundary_shift=False) -> io.NodeOutput:
+        # a value written while the chained rule was its own mode still means the
+        # chained rule, so it is read here rather than being downgraded to a
+        # weight kernel
+        raw_mode = " ".join(str(temporal_tile_mode if temporal_tile_mode is not None
+                                else "").strip().lower().split()).replace("_", " ")
+        mode = normalize_mode(temporal_tile_mode)
         if chunk_length % 17 != 0:
             raise ValueError(f"chunk_length must be a multiple of 17 (the model's keyframe grid step); got {chunk_length}")
         if temporal_overlap % 17 != 0:
             raise ValueError(f"temporal_overlap must be a multiple of 17 (the model's keyframe grid step); got {temporal_overlap}")
         if temporal_overlap >= chunk_length:
             raise ValueError("temporal_overlap must be smaller than chunk_length")
+        if cut_min_shot_frames < 5:
+            raise ValueError("cut_min_shot_frames must be at least 5 pixel frames")
+        chunked = mode == MODE_STANDARD
+        overlap_mode = normalize_overlap_mode(
+            OVERLAP_CHAINED if raw_mode.startswith("chain") else tiled_overlap_mode)
         param = {
             "chunk_length": chunk_length,
             "temporal_overlap": temporal_overlap,
             "anchor_strength": anchor_strength,
+            "temporal_tile_mode": mode,
+            # the mode-specific switches are cleared for the modes they do not
+            # belong to, so the bundle can never carry a value the visible widgets
+            # do not show
+            "auto_split": bool(auto_split) and chunked,
+            "cut_threshold": float(cut_threshold),
+            "cut_min_shot_frames": int(cut_min_shot_frames),
+            "tiled_overlap_mode": overlap_mode,
+            "tiled_boundary_shift": bool(tiled_boundary_shift) and not chunked,
         }
+        print(f"[MMH3 Temporal Split Params] mode '{mode}'"
+              + (f", chunk {chunk_length} frames / overlap {temporal_overlap}"
+                 + (", auto split (cut-aware seams)" if param["auto_split"] else "")
+                 if chunked else
+                 f", windows {chunk_length} frames / band {temporal_overlap}"
+                 f", overlap rule '{overlap_mode}'"
+                 + (", boundary shift on" if param["tiled_boundary_shift"] else "")))
         return io.NodeOutput(param)
+
 
 
 class MMH3SpatialSplitParams(io.ComfyNode):
@@ -1485,7 +1681,7 @@ class MMH3UltimateUpscale(io.ComfyNode):
                 H3_UPSCALE_PARAM.Input("latent_upscale_param", optional=True,
                                        tooltip="Output of 'MMH3 Latent Upscale with Model Params' (H3 3D upscaler) OR 'MMH3 Latent Upscale Params' (model-free interpolation). Leave unconnected to skip upscaling."),
                 H3_TEMPORAL_PARAM.Input("temporal_split_param", optional=True,
-                                        tooltip="Output of 'MMH3 Temporal Split Params'. Leave unconnected to process the latent as a single chunk."),
+                                        tooltip="Output of 'MMH3 Temporal Split Params'. Leave unconnected to process the latent as a single chunk. Its temporal_tile_mode decides the mechanism: 'standard' samples the chunks one at a time, 'tiled diff' samples the whole clip in one run with per-step time windows."),
                 H3_SPATIAL_PARAM.Input("spatial_split_param", optional=True,
                                        tooltip="Output of 'MMH3 Spatial Split Params'. Leave unconnected to sample each chunk whole (no tiling)."),
                 H3_FUN_CONTROL_PARAM.Input("fun_control_param", optional=True,
@@ -1540,11 +1736,36 @@ class MMH3UltimateUpscale(io.ComfyNode):
         tv = video.shape[2]
         ta = audio.shape[-1]
 
+        # which temporal mechanism runs, and how the timeline is cut. The chunk
+        # spans are the WINDOWS of the per-step modes as well, so both mechanisms
+        # share one split (see temporal_tile.py).
+        tile_cfg = None
+        tiled_shift = False
+        cut_seams = set()
         if temporal_split_param is not None:
             chunk_length = int(temporal_split_param["chunk_length"])
             overlap = int(temporal_split_param["temporal_overlap"])
-            bounds, frame_count = compute_segments(tv, chunk_length, overlap)
             anchor_strength = temporal_split_param["anchor_strength"]
+            tile_mode = normalize_mode(temporal_split_param.get("temporal_tile_mode"))
+            if (tile_mode == MODE_STANDARD
+                    and bool(temporal_split_param.get("auto_split", False))):
+                bounds, frame_count, cut_seams = cut_segments(
+                    video, tv, chunk_length, overlap,
+                    float(temporal_split_param.get("cut_threshold", CUT_THRESHOLD_DEFAULT)),
+                    int(temporal_split_param.get("cut_min_shot_frames",
+                                                 CUT_MIN_SHOT_FRAMES_DEFAULT)))
+            else:
+                bounds, frame_count = compute_segments(tv, chunk_length, overlap)
+            if is_tiled_mode(tile_mode):
+                tiled_shift = bool(temporal_split_param.get("tiled_boundary_shift", False))
+                overlap_mode = normalize_overlap_mode(
+                    temporal_split_param.get("tiled_overlap_mode"))
+                tile_cfg = {
+                    "mode": tile_mode,
+                    "method": method_of(overlap_mode),
+                    "overlap": overlap_tokens(overlap),
+                    "overlap_mode": overlap_mode,
+                }
         else:
             frame_count = frames_for_tokens(tv)
             bounds = [(0, 0, tv, frame_count)]
@@ -1573,7 +1794,48 @@ class MMH3UltimateUpscale(io.ComfyNode):
                                   and "model_name" in latent_upscale_param
                                   and not latent_upscale_param.get("offload_model", True))
 
-        for i, (k0, f0, k1, f1) in enumerate(bounds):
+        # Per-step temporal modes: ONE sampling run instead of the chunk loop.
+        # They need at least two windows - a clip that fits in one chunk of
+        # `chunk_length` frames has nothing to tile, and is sampled whole (which
+        # is what the chunk loop would do with one bound anyway).
+        use_tiled = tile_cfg is not None and len(bounds) >= 2
+        if tile_cfg is not None and not use_tiled:
+            print("[MMH3-UltimateUpscale] temporal tile mode '%s' needs at least "
+                  "two windows, but the clip fits in one chunk - sampling it whole"
+                  % tile_cfg["mode"])
+        if use_tiled:
+            if fun_control_param is not None:
+                raise ValueError(
+                    "temporal tile mode '%s' samples the whole clip in one run, so "
+                    "the Fun Controlnet is a whole-canvas hint with no windowed "
+                    "form. Disconnect 'fun_control_param', or set temporal tile "
+                    "mode back to 'standard'." % tile_cfg["mode"])
+            if inpaint_param is not None:
+                raise ValueError(
+                    "temporal tile mode '%s' does not support the spatial inpaint "
+                    "chain (it pins seams of the chunked spatial split, which this "
+                    "mode does not run). Disconnect 'inpaint_param', or set "
+                    "temporal tile mode back to 'standard'." % tile_cfg["mode"])
+            acc_v, acc_a, tiled_info = temporal_tiled_process(
+                video, audio, conditioning, bounds, spatial_split_param,
+                latent_upscale_param, model, noise, sampler, sigmas, negative, cfg,
+                tile_cfg, tiled_shift, keep_upscaler_resident)
+            segments_debug.append({
+                "chunk": 0,
+                "mode": tiled_info["mode"],
+                "frame_start": 0,
+                "frame_count": frame_count,
+                "windows": tiled_info["windows"],
+                "window_frames": tiled_info["window_frames"],
+                "overlap_mode": tiled_info["overlap_mode"],
+                "boundary_shift": tiled_info["boundary_shift"],
+                "spatial_tiled_inside": tiled_info["spatial_tiled_inside"],
+                "upscaled": latent_upscale_param is not None,
+                "spatial_h": int(acc_v.shape[3]),
+                "spatial_w": int(acc_v.shape[4]),
+            })
+
+        for i, (k0, f0, k1, f1) in enumerate(() if use_tiled else bounds):
             chunk_v = video[:, :, k0:k1].contiguous()
             a0, a1 = audio_range(f0, f1)
             a1 = min(a1, ta)
@@ -1601,8 +1863,12 @@ class MMH3UltimateUpscale(io.ComfyNode):
             #    workflow the conditioning is generated at the upscaled size already
             cond_i = reanchor_conditioning(conditioning, f0, f1, (chunk_v.shape[3], chunk_v.shape[4]))
 
-            # 3. pin frame-0 keyframe to the previous chunk's re-sampled frame
-            if i > 0 and acc_v is not None:
+            # 3. pin frame-0 keyframe to the previous chunk's re-sampled frame.
+            #    A seam on a detected SHOT CUT is exempt: the two sides are
+            #    different shots, so there is nothing to keep, and pinning the new
+            #    shot's first frame to the old shot's last one would drag the old
+            #    picture into the new one.
+            if i > 0 and acc_v is not None and k0 not in cut_seams:
                 cond_i = anchor_conditioning(cond_i, acc_v, f0, anchor_strength)
 
             # 4. inner loop: spatial split -> sample -> stitch
@@ -1636,7 +1902,20 @@ class MMH3UltimateUpscale(io.ComfyNode):
                         cond_i, fun_control["control_net"], fun_control["vae"], chunk_hint,
                         fun_control["strength"], sigmas, fun_control,
                         getattr(model, "model_sampling", None))
-                piece = {"samples": comfy.nested_tensor.NestedTensor((chunk_v, chunk_a))}
+                # Audio stays FROZEN here too (the spatial path says the same with
+                # its all-zero audio mask): the whole chunk's audio rows are
+                # excluded from denoising, so the model never re-draws them. The
+                # step 5 stitch takes `chunk_a` verbatim either way - the mask is
+                # what keeps a re-sampled audio from ever entering the picture's
+                # context, not what keeps the output audio intact.
+                mv = torch.ones((1, 1, 1, chunk_v.shape[3], chunk_v.shape[4]),
+                                device=chunk_v.device, dtype=torch.float32)
+                ma = torch.zeros((1, 32, 2, chunk_a.shape[-1]),
+                                 device=chunk_a.device, dtype=chunk_a.dtype)
+                piece = {
+                    "samples": comfy.nested_tensor.NestedTensor((chunk_v, chunk_a)),
+                    "noise_mask": comfy.nested_tensor.NestedTensor((mv, ma)),
+                }
                 out = sample_piece(piece, cond_i, model, noise, sampler, sigmas, negative, cfg)
                 chunk_out_v = out.tensors[0]
 
