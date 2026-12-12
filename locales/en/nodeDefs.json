@@ -53,16 +53,34 @@
   },
   "MMH3TemporalSplitParams": {
     "display_name": "MMH3 Temporal Split Params",
-    "description": "Bundle the temporal split settings for the 'MMH3 Ultimate Upscale' node: how the input latent is cut into overlapping time chunks (outer loop) and how seams are anchored.",
+    "description": "Bundle the temporal settings for the 'MMH3 Ultimate Upscale' node: which temporal mechanism runs ('standard' samples the chunks one at a time, 'tiled diff' samples the whole clip once with per-step time windows), how it is cut, and the seam rules of the chosen mode.",
     "inputs": {
+      "temporal_tile_mode": {
+        "tooltip": "The temporal mechanism. 'standard' (default): sample each chunk to completion and cross-fade the neighbours - the historical behaviour. 'tiled diff': ONE sampling run over the whole clip, every denoising step slicing it into the same windows and combining the window predictions with the overlap rule, so all windows see the same x_t."
+      },
       "chunk_length": {
-        "tooltip": "Target pixel frames per chunk (at 24 fps). MUST be a multiple of 17 (one keyframe grid step). 136 = ~5.7s, 153 = ~6.4s."
+        "tooltip": "Target pixel frames per piece (at 24 fps). MUST be a multiple of 17 (one keyframe grid step). 136 = ~5.7s, 153 = ~6.4s. In 'tiled diff' this is the WINDOW length: the longest stretch one forward pass attends over."
       },
       "temporal_overlap": {
-        "tooltip": "Pixel frames of overlap between consecutive chunks. MUST be a multiple of 17; recommended 17."
+        "tooltip": "Pixel frames of overlap between consecutive pieces. MUST be a multiple of 17; recommended 17. In 'standard' it is the cross-faded band; in 'tiled diff' it is the band two windows share (blended, or handed over when the overlap rule is 'chained')."
       },
       "anchor_strength": {
-        "tooltip": "How much of the previous chunk's re-sampled boundary the frozen frame-0 anchor keeps: 1.0 = exact content, 0.999 = model default, 0.0 = no anchoring."
+        "tooltip": "'standard' only: how much of the previous chunk's re-sampled boundary the frozen frame-0 anchor keeps: 1.0 = exact content, 0.999 = model default, 0.0 = no anchoring. Ignored by 'tiled diff' and by a seam placed on a detected shot cut."
+      },
+      "auto_split": {
+        "tooltip": "'standard' only: place the chunk seams on the SHOT CUTS a detector finds in the input latent instead of wherever an even split lands. A seam on a cut gets no overlap band and no frame-0 anchor. No cut found -> the even split, unchanged."
+      },
+      "cut_threshold": {
+        "tooltip": "'auto split' only: how many times the clip's own median step a run of boundaries has to be before a seam is placed on it (a real cut reads 7-9x on edited footage, 2-3x on generated footage; a quiet clip's strongest step reads 1.3x). A second gate runs with it: a pooled-layout correlation under r 0.85 is a cut whatever this says."
+      },
+      "cut_min_shot_frames": {
+        "tooltip": "'auto split' only: the shortest shot worth a seam, in PIXEL FRAMES, measured on both sides of a candidate cut - and the minimum spacing between two seams. 34 = two 17-frame groups."
+      },
+      "tiled_overlap_mode": {
+        "tooltip": "'tiled diff' only: how the rows two windows share are decided. 'overlap-linear' (default) ramps 0->1 / 1->0 only inside the band; 'flat' is a plain average (50/50 in every band); 'gaussian' falls off smoothly over the whole window; 'pyramid' is the integer distance from the nearest window edge; 'relative' is the native 'relative' bias (matches 'pyramid' with static windows); 'chained' averages nothing - every row keeps the earliest window's prediction and the band is split between its two owners at the midpoint (this used to be the separate 'chained diff' mode)."
+      },
+      "tiled_boundary_shift": {
+        "tooltip": "'tiled diff' only: move the interior window boundaries by up to two 17-frame groups from step to step, so the boundary bias is averaged over the trajectory instead of landing on the same frames. The band keeps its width; only the first and last window change length."
       }
     },
     "outputs": {
