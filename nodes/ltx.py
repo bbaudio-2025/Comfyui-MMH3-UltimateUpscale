@@ -7,6 +7,8 @@ Audio is carried unchanged (frozen, mask=0). Kept in its own module so that
 upstream LTX algorithm updates only need to touch this file.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
